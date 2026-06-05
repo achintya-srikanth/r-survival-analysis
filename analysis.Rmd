@@ -1,0 +1,303 @@
+---
+title: "Clinical Risk & Longitudinal Survival Inference"
+author: "Achintya Srikanth"
+output:
+  html_document:
+    theme: cosmo
+    highlight: tango
+    toc: true
+    toc_float: true
+    code_folding: show
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+This analysis aims to explore the effects of multiple patient attributes on their survival rate over time.
+
+Loading libraries and datasets:
+
+```{r}
+suppressWarnings(suppressPackageStartupMessages({
+library(tidyverse)
+library(survival)
+library(survminer)
+library(randomForest)
+library(pROC)
+library(e1071)
+library(ggpubr)
+library(car)
+}))
+```
+
+```{r}
+url <- "https://archive.ics.uci.edu/ml/machine-learning-databases/00519/heart_failure_clinical_records_dataset.csv"
+heart_data <- read_csv(url, show_col_types = FALSE)
+```
+
+```{r}
+summary(heart_data)
+```
+
+```{r}
+colnames(heart_data)
+```
+
+Feature engineering and EDA:
+
+Changing categorical features to factor type:
+
+```{r}
+
+num_features <- c("age", "creatinine_phosphokinase", "ejection_fraction", "platelets", "serum_creatinine", "serum_sodium")
+cat_features <- c("anaemia", "diabetes", "high_blood_pressure", "sex", "smoking")
+
+cat_features <- heart_data %>%
+  mutate(
+    DEATH_EVENT = as.numeric(DEATH_EVENT),
+    across(all_of(cat_features), as_factor)
+    ) %>%
+  select(all_of(cat_features), DEATH_EVENT) %>%
+  as_tibble()
+```
+
+Normalizing numerical features:
+
+```{r}
+
+num_features <- heart_data %>%
+  select(all_of(num_features)) %>%
+  scale() %>%
+  as.data.frame() %>%
+  mutate(across(everything(), as.numeric))
+```
+
+```{r}
+
+df <- bind_cols(num_features, cat_features , time = as.numeric(heart_data$time))
+```
+
+Checking for high multicollinearity:
+
+```{r}
+
+vif_model <- lm(time ~ ., data = df)
+vif_scores <- vif(vif_model)
+print("--- Baseline Feature Variance Inflation Factors (VIF) ---")
+print(vif_scores)
+```
+
+VIF scores within acceptable range (1 - 5). Verifying explainability of features using PCA:
+
+```{r}
+
+pca_analysis <- prcomp(num_features, center = FALSE, scale. = FALSE) # Already scaled manually
+print("--- Proportion of Variance Explained by Principal Components ---")
+print(summary(pca_analysis))
+```
+
+Variance is proportional. Moving on to survival analysis:
+
+```{r}
+
+surv_obj <- Surv(time = df$time, event = df$DEATH_EVENT)
+
+cox_model <- coxph(surv_obj ~ age + ejection_fraction + serum_creatinine + high_blood_pressure + diabetes, data = df)
+print("--- Cox Proportional Hazards Output ---")
+summary(cox_model)
+```
+
+Interpretation of the Result:
+
+**1. Crucial Medical Insights: Hazard Ratios (`exp(coef)`)**
+
+The **`exp(coef)`** column which is the **Hazard Ratio (HR)** is the most important metric, tells us how much the risk of death changes for a patient.
+
+-   **`age`** (HR = 1.72): Since age is standardized (scaled), a **1 standard deviation increase in age increases the risk of death by 72%** (1.72 - 1.00 = 0.72), keeping all other factors equal. This is highly statistically significant (p \< 0.001).
+
+-   **`ejection_fraction`** (HR = 0.56): A hazard ratio below 1.0 means a **protective effect**. A 1 standard deviation increase in ejection fraction **decreases the risk of death by 44%** (1.00 - 0.56 = 0.44). Higher heart pumping efficiency keeps patients alive longer. (Sometimes this can be an artifact of the effect of the feature changing over time. To confirm, we perform the Proportional Hazards test - see below)
+
+-   **`serum_creatinine`** (HR = 1.45): A 1 standard deviation increase in this kidney function marker **increases the risk of death by 45%**.
+
+-   **`high_blood_pressure1`** (HR = 1.59): This is a categorical factor. Patients with high blood pressure have a **59% higher risk of death** than patients without it. It is statistically significant (p = 0.0282).
+
+-   **`diabetes1`** (HR = 1.20): Diabetics have a 20% higher risk of death in this sample, but **it is not statistically significant (p = 0.4083)**. This means diabetes does not reliably predict earlier death once you account for age, kidney function, and heart performance.
+
+**2. Confidence Intervals (How certain are the results?)**
+
+Looking at the **`lower .95`** and **`upper .95`** columns at the bottom. They show the 95% Confidence Interval for your Hazard Ratios (`exp(coef)`).
+
+-   **The Rule of 1.0**: If a confidence interval **includes the number 1.0**, the effect is not statistically significant (it could increase risk, decrease risk, or do nothing).
+
+-   `high_blood_pressure1` ranges from **1.05 to 2.40**. Because the lower boundary is strictly above 1.0, we are confident it is a true risk factor.
+
+-   `diabetes1` ranges from **0.78 to 1.82**. Because it crosses 1.0, diabetes is not considered a reliable standalone predictor in this specific combination of variables.
+
+**3. Overall Model Performance**
+
+-   **Concordance = 0.729**: This is the model's C-index. A score of 0.729 means that if we pick two random patients, the model will **correctly predict who dies first 72.9% of the time**. This indicates a strong, capable predictive model.
+
+-   **Likelihood ratio / Wald / Score tests (p \~10\^-14)**: These global tests compare the model against a blank model with zero predictors. The incredibly tiny p-values prove that the combination of features is vastly superior to random guessing.
+
+    Testing the underlying assumption for Cox test (Proportional Hazards):
+
+```{r}
+
+ph_test <- cox.zph(cox_model) # Use your fitted coxph model object
+print("--- Proportional Hazards Assumption Test (`cox.zph`) ---")
+print(ph_test)
+```
+
+Plotting the above result:
+
+```{r}
+
+plot(ph_test)
+```
+
+The curves and summary statistics show that ejection fraction has a distinct, statistically significant non-random drift while the others have undulating paths (changing probably at every point of death) but no systematic drift.
+
+This means that the average effect of ejection fraction is protective, but its magnitude may change over time, e.g., in the early days it may be a strong predictor of survival but may stop mattering as much when other factors (comorbidities, etc) accumulate over time as the patient survives for longer and longer.
+
+Since the true clinical drivers seem to be the continuous variables, Kaplan-Meier is not ideal for plotting. Alternatively, Adjusted Survival curves varying each variable while keeping the others constant can be done. Plotting these survival curves:
+
+```{r}
+
+# Create 10 distinct patient profiles (2 for each of the 5 features)
+all_profiles <- data.frame(
+  # Base default is 0 for continuous (mean) and factor level "0" for binary
+  age =                 c(-1,  1,  0,  0,  0,  0,  0,  0,  0,  0),
+  ejection_fraction =   c( 0,  0, -1,  1,  0,  0,  0,  0,  0,  0),
+  serum_creatinine =    c( 0,  0,  0,  0, -1,  2,  0,  0,  0,  0),
+  high_blood_pressure = factor(c(0,0, 0,0, 0,0, 0,1, 0,0), levels = levels(df$high_blood_pressure)),
+  diabetes =            factor(c(0,0, 0,0, 0,0, 0,0, 0,1), levels = levels(df$diabetes))
+)
+
+# Label vectors to cleanly identify each row's context in the final plot
+profile_features <- c("Age", "Age", 
+                      "Ejection Fraction", "Ejection Fraction", 
+                      "Serum Creatinine", "Serum Creatinine", 
+                      "High Blood Pressure", "High Blood Pressure", 
+                      "Diabetes", "Diabetes")
+
+profile_risks <- c("Low Risk (-1 SD)", "High Risk (+1 SD)", 
+                   "Low Risk (-1 SD)", "High Risk (+1 SD)", 
+                   "Low Risk (-1 SD)", "High Risk (+2 SD)", 
+                   "Absent (0)", "Present (1)", 
+                   "Absent (0)", "Present (1)")
+
+# Fit the adjusted survival paths across all 10 profiles
+fit_all <- survfit(cox_model, newdata = all_profiles, data = df)
+```
+
+```{r}
+
+# Convert the survival matrix into a cleanly labeled dataframe
+plot_list <- list()
+
+for (i in 1:10) {
+  plot_list[[i]] <- data.frame(
+    time = fit_all$time,
+    survival = fit_all$surv[, i],
+    Feature = profile_features[i],
+    Risk_Level = profile_risks[i]
+  )
+}
+
+# Combine all lists together into a single master table
+combined_plot_data <- bind_rows(plot_list)
+```
+
+```{r}
+
+# Render the final comprehensive overview
+multi_cox_plot <- ggplot(combined_plot_data, aes(x = time, y = survival, color = Risk_Level)) +
+  geom_step(linewidth = 0.9) +
+  facet_wrap(~ Feature, scales = "fixed", ncol = 3) + # Splits plot into distinct panels
+  scale_color_manual(
+    values = c(
+      "Low Risk (-1 SD)" = "#2E9FDF",   "High Risk (+1 SD)" = "#E7B800", "High Risk (+2 SD)" = "#D9534F",
+      "Absent (0)" = "#2E9FDF",         "Present (1)" = "#D9534F"
+    )
+  ) +
+  scale_y_continuous(limits = c(0, 1)) +
+  labs(
+    title = "Adjusted Cox Proportional Hazards: Comparative Feature Analysis",
+    subtitle = "Isolating individual feature variance while holding remaining covariates at mean levels",
+    x = "Timeline (Days)",
+    y = "Probability of Survival",
+    color = "Clinical Stratification"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    strip.text = element_text(face = "bold", size = 11), # Panel title styling
+    legend.position = "bottom"
+  )
+
+print(multi_cox_plot)
+```
+
+These continuous variables taken together offer a significant source of insight for survivability. Let's compare that with Kaplan-Meier plot for High BP:
+
+```{r}
+
+# Isolate time, status, and your categorical features, then pivot to Long Format
+km_long_data <- df %>%
+  select(time, DEATH_EVENT, `High Blood Pressure` = high_blood_pressure, Diabetes = diabetes) %>%
+  pivot_longer(
+    cols = c(`High Blood Pressure`, Diabetes),
+    names_to = "Feature",
+    values_to = "Group_Status"
+  ) %>%
+  # Clean up labels for the plot legend (0 = Absent, 1 = Present)
+  mutate(Group_Status = ifelse(Group_Status == "1", "Present (1)", "Absent (0)"))
+```
+
+```{r}
+
+# Compute individual Kaplan-Meier survival curves for each sliced panel. Group by Feature and Group_Status to calculate separate curves
+km_curves <- km_long_data %>%
+  group_by(Feature, Group_Status) %>%
+  reframe(
+    # Fit a standard KM curve on the subset data
+    {
+      km_fit <- survfit(Surv(time, DEATH_EVENT) ~ 1)
+      data.frame(
+        time = km_fit$time,
+        survival = km_fit$surv
+      )
+    }
+  )
+```
+
+```{r}
+
+# Create the Facet Kaplan-Meier Plot
+km_facet_plot <- ggplot(km_curves, aes(x = time, y = survival, color = Group_Status)) +
+  geom_step(linewidth = 1) +
+  facet_wrap(~ Feature, ncol = 2) +
+  scale_color_manual(
+    values = c("Absent (0)" = "#2E9FDF", "Present (1)" = "#D9534F")
+  ) +
+  scale_y_continuous(limits = c(0, 1)) +
+  labs(
+    title = "Raw Kaplan-Meier Survival Curves: Categorical Group Stratification",
+    subtitle = "Unadjusted, raw clinical observations for sample population",
+    x = "Timeline (Days)",
+    y = "Probability of Survival",
+    color = "Condition Status"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    strip.text = element_text(face = "bold", size = 12),
+    legend.position = "bottom"
+  )
+
+print(km_facet_plot)
+```
+
+While diabetes seems to not matter, high blood pressure seems to play a statistically significant role in accelerating the event outcome (death), especially at the beginning.
